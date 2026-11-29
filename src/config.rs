@@ -180,6 +180,24 @@ pub(crate) struct CameraConfig {
     #[serde(default = "default_update_time", alias = "time")]
     pub(crate) update_time: bool,
 
+    /// UTC offset in whole hours (e.g. `-3` for America/Sao_Paulo) used when
+    /// setting the camera clock. When set, the camera clock is kept in sync
+    /// with the local time at this offset: it is corrected on connect and then
+    /// every `time_sync_interval` seconds whenever it drifts more than
+    /// `time_max_drift` seconds or reports a different offset. When unset the
+    /// legacy behaviour applies (`update_time` writes the clock in UTC).
+    #[serde(default, alias = "utc_offset")]
+    #[validate(range(min = -12, max = 14, message = "Invalid UTC offset (hours)", code = "time_utc_offset_hours"))]
+    pub(crate) time_utc_offset_hours: Option<i32>,
+
+    /// Seconds between clock checks while connected. 0 checks only on connect.
+    #[serde(default)]
+    pub(crate) time_sync_interval: u64,
+
+    /// Drift in seconds above which the camera clock is rewritten.
+    #[serde(default = "default_time_max_drift")]
+    pub(crate) time_max_drift: u64,
+
     #[validate(range(
         min = 1,
         max = 15000,
@@ -474,6 +492,10 @@ fn default_channel_id() -> u8 {
 
 fn default_update_time() -> bool {
     false
+}
+
+fn default_time_max_drift() -> u64 {
+    5
 }
 
 fn default_motion_timeout() -> f64 {
