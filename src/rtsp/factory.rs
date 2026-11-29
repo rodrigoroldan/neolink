@@ -341,8 +341,7 @@ pub(super) async fn make_factory(
                                         ) =>
                                     {
                                         appsrc_retry += 1;
-                                        if !reconnect_on_drop
-                                            && appsrc_retry >= MAX_APPSRC_RETRIES
+                                        if !reconnect_on_drop && appsrc_retry >= MAX_APPSRC_RETRIES
                                         {
                                             log::warn!(
                                                 "{name}::{stream}: AppSrc unavailable for {}s, exiting pump thread",
@@ -353,9 +352,7 @@ pub(super) async fn make_factory(
                                         log::debug!(
                                             "{name}::{stream}: AppSrc not ready (retry {appsrc_retry}), waiting 500ms..."
                                         );
-                                        std::thread::sleep(
-                                            std::time::Duration::from_millis(500),
-                                        );
+                                        std::thread::sleep(std::time::Duration::from_millis(500));
                                     }
                                     Err(ref e) => {
                                         log::info!(
@@ -527,7 +524,8 @@ fn send_to_appsrc(appsrc: &AppSrc, data: Vec<u8>, mut ts: Duration) -> AnyResult
         gst_buf_mut.set_dts(time);
         gst_buf_mut.set_pts(time);
         {
-            let mut map = gst_buf_mut.map_writable()
+            let mut map = gst_buf_mut
+                .map_writable()
                 .map_err(|_| anyhow!("Failed to map GStreamer buffer as writable"))?;
             map.copy_from_slice(data.as_slice());
         }
