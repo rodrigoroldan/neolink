@@ -1,9 +1,9 @@
 use gstreamer::ClockTime;
-use std::{collections::HashMap, time::Duration};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use gstreamer::{prelude::*, Bin, Caps, Element, ElementFactory, FlowError, GhostPad};
-use gstreamer_app::{AppSrc, AppSrcCallbacks, AppStreamType};
+use gstreamer_app::{AppLeakyType, AppSrc, AppSrcCallbacks, AppStreamType};
 use neolink_core::{
     bc_protocol::StreamKind,
     bcmedia::model::{
@@ -70,10 +70,7 @@ impl StreamConfig {
                                 .copied()
                                 .unwrap_or(encode.default_bitrate)
                                 * 1024,
-                            framerate_table
-                                .get(encode.default_framerate as usize)
-                                .copied()
-                                .unwrap_or(encode.default_framerate),
+                            resolve_fps(encode.default_framerate, &framerate_table),
                             framerate_table.clone(),
                             bitrate_table.clone(),
                         ))
@@ -96,8 +93,12 @@ impl StreamConfig {
     }
 
     fn update_fps(&mut self, fps: u32) {
-        let new_fps = self.fps_table.get(fps as usize).copied().unwrap_or(fps);
-        self.fps = new_fps;
+        let new_fps = resolve_fps(fps, &self.fps_table);
+        // A zero frame rate is meaningless (and would be used as a divisor),
+        // keep what we had.
+        if new_fps > 0 {
+            self.fps = new_fps;
+        }
     }
     #[allow(dead_code)]
     fn update_bitrate(&mut self, bitrate: u32) {
@@ -124,6 +125,25 @@ impl StreamConfig {
                 self.vid_type = Some(*video_type);
             }
         }
+    }
+}
+
+/// Resolves a frame rate reported by the camera into frames per second.
+///
+/// Reolink cameras report the frame rate itself, both in the BcMedia info
+/// header and as `defaultFramerate` in the encode table, e.g. `20` with a
+/// table of `20,18,16,15,12,10,8,6,4,2`. Some OEM firmwares (e.g. Swann)
+/// report an index into `framerateTable` instead. Only treat the value as an
+/// index when it is not itself one of the frame rates in the table, otherwise
+/// a real frame rate such as `10` would be read as `table[10]`.
+fn resolve_fps(reported: u32, fps_table: &[u32]) -> u32 {
+    if fps_table.contains(&reported) {
+        reported
+    } else {
+        fps_table
+            .get(reported as usize)
+            .copied()
+            .unwrap_or(reported)
     }
 }
 
@@ -154,6 +174,7 @@ pub(super) async fn make_factory(
     camera: NeoInstance,
     stream: StreamKind,
 ) -> AnyResult<(NeoMediaFactory, JoinHandle<AnyResult<()>>)> {
+    let reconnect_on_drop = camera.config().await?.borrow().reconnect_on_drop;
     let (client_tx, mut client_rx) = mpsc(100);
     // Create the task that creates the pipelines
     let thread = tokio::task::spawn(async move {
@@ -171,6 +192,7 @@ pub(super) async fn make_factory(
 
                         // Start the camera
                         let config = camera.config().await?.borrow().clone();
+                        let reconnect_on_drop = config.reconnect_on_drop;
                         let mut media_rx = camera.stream_while_live(stream).await?;
 
                         log::trace!("{name}::{stream}: Learning camera stream type");
@@ -243,15 +265,16 @@ pub(super) async fn make_factory(
                         // Run blocking code on a seperate thread
                         // This is not an async thread
                         std::thread::spawn(move || {
-                            let mut aud_ts = 0u32;
-                            let mut vid_ts = 0u32;
-                            let mut pools = Default::default();
+                            // Running timestamps in microseconds. These must be
+                            // 64 bit: a u32 wraps after 2^32 us (~71.6 min) and
+                            // the PTS would jump back to zero.
+                            let mut aud_ts = 0u64;
+                            let mut vid_ts = 0u64;
 
                             log::trace!("{name}::{stream}: Sending buffered frames");
                             for buffered in buffer.drain(..) {
                                 send_to_sources(
                                     buffered,
-                                    &mut pools,
                                     &vid_src,
                                     &aud_src,
                                     &mut vid_ts,
@@ -261,20 +284,86 @@ pub(super) async fn make_factory(
                             }
 
                             log::trace!("{name}::{stream}: Sending new frames");
+                            // Counter for consecutive frames skipped because the
+                            // AppSrc was temporarily unavailable.  When
+                            // reconnect_on_drop is true we retry indefinitely
+                            // (the loop exits naturally when media_rx closes,
+                            // i.e. the camera permanently disconnects).
+                            // When reconnect_on_drop is false we keep the old
+                            // 60-second bail-out so behaviour is unchanged.
+                            // A closed AppSrc is permanent and ends the thread.
+                            let mut appsrc_retry: u32 = 0;
+                            const MAX_APPSRC_RETRIES: u32 = 120; // used only when reconnect_on_drop=false
+                            let label = format!("{name}::{stream}");
+                            let mut overflow = OverflowReport::new();
+
                             while let Some(data) = media_rx.blocking_recv() {
                                 let r = send_to_sources(
                                     data,
-                                    &mut pools,
                                     &vid_src,
                                     &aud_src,
                                     &mut vid_ts,
                                     &mut aud_ts,
                                     &stream_config,
                                 );
-                                if let Err(r) = &r {
-                                    log::info!("Failed to send to source: {r:?}");
+                                match r {
+                                    Ok(overflowed) => {
+                                        if appsrc_retry > 0 {
+                                            log::info!(
+                                                "{name}::{stream}: AppSrc recovered after {}s",
+                                                appsrc_retry / 2
+                                            );
+                                        }
+                                        appsrc_retry = 0;
+                                        overflow.record(overflowed, &label, [&vid_src, &aud_src]);
+                                    }
+                                    Err(ref e)
+                                        if matches!(
+                                            e.downcast_ref::<AppSrcUnavailable>(),
+                                            Some(AppSrcUnavailable::Closed)
+                                        ) =>
+                                    {
+                                        // The AppSrc has been removed from its bin,
+                                        // which only happens when the RTSP media that
+                                        // owned it is destroyed. It can never be fed
+                                        // again: the next client gets a new pipeline and
+                                        // a new pump thread. Stop here instead of keeping
+                                        // a second camera stream alive for nothing.
+                                        log::info!(
+                                            "{name}::{stream}: AppSrc was removed from its pipeline, stopping this pump thread"
+                                        );
+                                        break;
+                                    }
+                                    Err(ref e)
+                                        if matches!(
+                                            e.downcast_ref::<AppSrcUnavailable>(),
+                                            Some(AppSrcUnavailable::NotLinked)
+                                        ) =>
+                                    {
+                                        appsrc_retry += 1;
+                                        if !reconnect_on_drop
+                                            && appsrc_retry >= MAX_APPSRC_RETRIES
+                                        {
+                                            log::warn!(
+                                                "{name}::{stream}: AppSrc unavailable for {}s, exiting pump thread",
+                                                appsrc_retry / 2
+                                            );
+                                            r?;
+                                        }
+                                        log::debug!(
+                                            "{name}::{stream}: AppSrc not ready (retry {appsrc_retry}), waiting 500ms..."
+                                        );
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(500),
+                                        );
+                                    }
+                                    Err(ref e) => {
+                                        log::info!(
+                                            "{name}::{stream}: Failed to send to source: {e:?}"
+                                        );
+                                        r?;
+                                    }
                                 }
-                                r?;
                             }
                             log::trace!("All media recieved");
                             AnyResult::Ok(())
@@ -296,68 +385,115 @@ pub(super) async fn make_factory(
         Ok(Some(element))
     })
     .await?;
+    factory.set_reconnect_on_drop(reconnect_on_drop);
     Ok((factory, thread))
 }
 
+/// Sends one camera frame to the matching AppSrc.
+///
+/// Returns `true` if the AppSrc queue was already full, i.e. an older queued
+/// buffer had to be discarded to make room for this one.
 fn send_to_sources(
     data: BcMedia,
-    pools: &mut HashMap<usize, gstreamer::BufferPool>,
     vid_src: &Option<AppSrc>,
     aud_src: &Option<AppSrc>,
-    vid_ts: &mut u32,
-    aud_ts: &mut u32,
+    vid_ts: &mut u64,
+    aud_ts: &mut u64,
     stream_config: &StreamConfig,
-) -> AnyResult<()> {
-    // Update TS
+) -> AnyResult<bool> {
+    let mut overflowed = false;
     match data {
         BcMedia::Aac(aac) => {
             let duration = aac.duration().expect("Could not calculate AAC duration");
             if let Some(aud_src) = aud_src.as_ref() {
-                log::debug!("Sending AAC: {:?}", Duration::from_micros(*aud_ts as u64));
-                send_to_appsrc(
-                    aud_src,
-                    aac.data,
-                    Duration::from_micros(*aud_ts as u64),
-                    pools,
-                )?;
+                log::debug!("Sending AAC: {:?}", Duration::from_micros(*aud_ts));
+                overflowed = send_to_appsrc(aud_src, aac.data, Duration::from_micros(*aud_ts))?;
             }
-            *aud_ts += duration;
+            *aud_ts += u64::from(duration);
         }
         BcMedia::Adpcm(adpcm) => {
             let duration = adpcm
                 .duration()
                 .expect("Could not calculate ADPCM duration");
             if let Some(aud_src) = aud_src.as_ref() {
-                log::trace!("Sending ADPCM: {:?}", Duration::from_micros(*aud_ts as u64));
-                send_to_appsrc(
-                    aud_src,
-                    adpcm.data,
-                    Duration::from_micros(*aud_ts as u64),
-                    pools,
-                )?;
+                log::trace!("Sending ADPCM: {:?}", Duration::from_micros(*aud_ts));
+                overflowed = send_to_appsrc(aud_src, adpcm.data, Duration::from_micros(*aud_ts))?;
             }
-            *aud_ts += duration;
+            *aud_ts += u64::from(duration);
         }
         BcMedia::Iframe(BcMediaIframe { data, .. })
         | BcMedia::Pframe(BcMediaPframe { data, .. }) => {
             if let Some(vid_src) = vid_src.as_ref() {
-                log::trace!("Sending VID: {:?}", Duration::from_micros(*vid_ts as u64));
-                send_to_appsrc(vid_src, data, Duration::from_micros(*vid_ts as u64), pools)?;
+                log::trace!("Sending VID: {:?}", Duration::from_micros(*vid_ts));
+                overflowed = send_to_appsrc(vid_src, data, Duration::from_micros(*vid_ts))?;
             }
             const MICROSECONDS: u32 = 1000000;
-            *vid_ts += MICROSECONDS / stream_config.fps;
+            *vid_ts += u64::from(MICROSECONDS / stream_config.fps);
         }
         _ => {}
     }
-    Ok(())
+    Ok(overflowed)
 }
 
-fn send_to_appsrc(
-    appsrc: &AppSrc,
-    data: Vec<u8>,
-    mut ts: Duration,
-    pools: &mut HashMap<usize, gstreamer::BufferPool>,
-) -> AnyResult<()> {
+/// Rate-limited report of pushes that found an AppSrc queue full.
+///
+/// The AppSrc queues are leaky (see [`make_appsrc`]): when one is full the
+/// oldest queued buffer is discarded. That keeps memory bounded, but it also
+/// means frames are being lost because data arrives faster than the pipeline
+/// consumes it (or nothing consumes it at all). Make that visible.
+struct OverflowReport {
+    overflows: u64,
+    since: Instant,
+}
+
+impl OverflowReport {
+    const INTERVAL: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self {
+            overflows: 0,
+            since: Instant::now(),
+        }
+    }
+
+    fn record(&mut self, overflowed: bool, label: &str, sources: [&Option<AppSrc>; 2]) {
+        if overflowed {
+            self.overflows += 1;
+        }
+        if self.since.elapsed() < Self::INTERVAL {
+            return;
+        }
+        if self.overflows > 0 {
+            let state = sources
+                .iter()
+                .filter_map(|src| src.as_ref())
+                .map(|src| {
+                    format!(
+                        "{}: state={:?} level={}/{} bytes",
+                        src.name(),
+                        src.current_state(),
+                        src.current_level_bytes(),
+                        src.max_bytes()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::warn!(
+                "{label}: {} frame(s) in the last {}s found the AppSrc queue full, older buffers were discarded ({state})",
+                self.overflows,
+                self.since.elapsed().as_secs(),
+            );
+        }
+        self.overflows = 0;
+        self.since = Instant::now();
+    }
+}
+
+/// Pushes a frame into an AppSrc.
+///
+/// Returns `true` if the queue was already full, in which case the AppSrc
+/// discards its oldest queued buffer to make room for this one.
+fn send_to_appsrc(appsrc: &AppSrc, data: Vec<u8>, mut ts: Duration) -> AnyResult<bool> {
     check_live(appsrc)?; // Stop if appsrc is dropped
 
     // In live mode we follow the advice in
@@ -373,46 +509,37 @@ fn send_to_appsrc(
                 ts = Duration::from_micros(time.useconds());
             } else {
                 // Not playing
-                return Ok(());
+                return Ok(false);
             }
         } else {
             // Clock not up yet
-            return Ok(());
+            return Ok(false);
         }
     }
     let buf = {
-        let msg_size = data.len();
-
-        // Get or create a pool of this len
-        let pool = pools.entry(msg_size).or_insert_with_key(|size| {
-            let pool = gstreamer::BufferPool::new();
-            let mut pool_config = pool.config();
-            // Set a max buffers to ensure we don't grow in memory endlessly
-            pool_config.set_params(None, (*size) as u32, 8, 32);
-            pool.set_config(pool_config).unwrap();
-            pool.set_active(true).unwrap();
-            pool
-        });
-
-        // Get a buffer from the pool and then copy in the data
-        let gst_buf = {
-            let mut new_buf = pool.acquire_buffer(None).unwrap();
-            let gst_buf_mut = new_buf.get_mut().unwrap();
-            let time = ClockTime::from_useconds(ts.as_micros() as u64);
-            gst_buf_mut.set_dts(time);
-            gst_buf_mut.set_pts(time);
-            let mut gst_buf_data = gst_buf_mut.map_writable().unwrap();
-            gst_buf_data.copy_from_slice(data.as_slice());
-            drop(gst_buf_data);
-            new_buf
-        };
-
-        // Return the new buffer with the data
+        // Allocate directly — video frames have nearly unique sizes (entropy coding),
+        // so a per-size BufferPool HashMap grows without bound and is the root cause
+        // of the long-running memory leak observed with battery cameras.
+        let mut gst_buf = gstreamer::Buffer::with_size(data.len())
+            .map_err(|e| anyhow!("Failed to allocate GStreamer buffer: {e:?}"))?;
+        let gst_buf_mut = gst_buf.get_mut().unwrap();
+        let time = ClockTime::from_useconds(ts.as_micros() as u64);
+        gst_buf_mut.set_dts(time);
+        gst_buf_mut.set_pts(time);
+        {
+            let mut map = gst_buf_mut.map_writable()
+                .map_err(|_| anyhow!("Failed to map GStreamer buffer as writable"))?;
+            map.copy_from_slice(data.as_slice());
+        }
         gst_buf
     };
 
+    // The queue is leaky: if it is already full, pushing discards the oldest
+    // queued buffer. Note it so the caller can report it.
+    let overflowed = appsrc.max_bytes() > 0 && appsrc.current_level_bytes() >= appsrc.max_bytes();
+
     // Push buffer into the appsrc
-    match appsrc.push_buffer(buf) {
+    let overflowed = match appsrc.push_buffer(buf) {
         Ok(_) => {
             // log::info!(
             //     "Send {}{} on {}",
@@ -420,37 +547,47 @@ fn send_to_appsrc(
             //     if data.keyframe { " (keyframe)" } else { "" },
             //     appsrc.name()
             // );
-            Ok(())
+            Ok(overflowed)
         }
         Err(FlowError::Flushing) => {
-            // Buffer is full just skip
-            log::info!(
-                "Buffer full on {} pausing stream until client consumes frames",
-                appsrc.name()
-            );
-            Ok(())
+            // The appsrc is stopped or flushing (e.g. its media was shut
+            // down). It does not accept data in this state: skip the frame.
+            log::debug!("{} is flushing or stopped, dropping frame", appsrc.name());
+            Ok(false)
         }
         Err(e) => Err(anyhow!("Error in streaming: {e:?}")),
     }?;
-    // Check if we need to pause
-    if appsrc.current_level_bytes() >= appsrc.max_bytes() * 2 / 3
-        && matches!(appsrc.current_state(), gstreamer::State::Paused)
-    {
-        appsrc.set_state(gstreamer::State::Playing).unwrap();
-    } else if appsrc.current_level_bytes() <= appsrc.max_bytes() / 3
-        && matches!(appsrc.current_state(), gstreamer::State::Playing)
-    {
-        appsrc.set_state(gstreamer::State::Paused).unwrap();
-    }
-    Ok(())
+    Ok(overflowed)
 }
-fn check_live(app: &AppSrc) -> Result<()> {
-    app.bus().ok_or(anyhow!("App source is closed"))?;
+
+/// Why an AppSrc cannot currently take data
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppSrcUnavailable {
+    /// The AppSrc has no bus: it was removed from its bin, which happens when
+    /// the RTSP media owning the pipeline is destroyed. This is permanent.
+    Closed,
+    /// The AppSrc src pad is not linked to the rest of its pipeline.
+    NotLinked,
+}
+
+impl std::fmt::Display for AppSrcUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppSrcUnavailable::Closed => f.write_str("App source is closed"),
+            AppSrcUnavailable::NotLinked => f.write_str("App source is not linked"),
+        }
+    }
+}
+
+impl std::error::Error for AppSrcUnavailable {}
+
+fn check_live(app: &AppSrc) -> Result<(), AppSrcUnavailable> {
+    app.bus().ok_or(AppSrcUnavailable::Closed)?;
     app.pads()
         .iter()
         .all(|pad| pad.is_linked())
         .then_some(())
-        .ok_or(anyhow!("App source is not linked"))
+        .ok_or(AppSrcUnavailable::NotLinked)
 }
 
 fn clear_bin(bin: &Element) -> Result<()> {
@@ -516,17 +653,7 @@ fn pipe_h264(bin: &Element, stream_config: &StreamConfig) -> Result<Linked> {
         .dynamic_cast::<Bin>()
         .map_err(|_| anyhow!("Media source's element should be a bin"))?;
     log::debug!("Building H264 Pipeline");
-    let source = make_element("appsrc", "vidsrc")?
-        .dynamic_cast::<AppSrc>()
-        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
-
-    source.set_is_live(false);
-    source.set_block(false);
-    source.set_min_latency(1000 / (stream_config.fps as i64));
-    source.set_property("emit-signals", false);
-    source.set_max_bytes(buffer_size as u64);
-    source.set_do_timestamp(false);
-    source.set_stream_type(AppStreamType::Stream);
+    let source = make_appsrc("vidsrc", buffer_size, stream_config)?;
 
     let source = source
         .dynamic_cast::<Element>()
@@ -568,16 +695,7 @@ fn pipe_h265(bin: &Element, stream_config: &StreamConfig) -> Result<Linked> {
         .dynamic_cast::<Bin>()
         .map_err(|_| anyhow!("Media source's element should be a bin"))?;
     log::debug!("Building H265 Pipeline");
-    let source = make_element("appsrc", "vidsrc")?
-        .dynamic_cast::<AppSrc>()
-        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
-    source.set_is_live(false);
-    source.set_block(false);
-    source.set_min_latency(1000 / (stream_config.fps as i64));
-    source.set_property("emit-signals", false);
-    source.set_max_bytes(buffer_size as u64);
-    source.set_do_timestamp(false);
-    source.set_stream_type(AppStreamType::Stream);
+    let source = make_appsrc("vidsrc", buffer_size, stream_config)?;
 
     let source = source
         .dynamic_cast::<Element>()
@@ -620,17 +738,7 @@ fn pipe_aac(bin: &Element, stream_config: &StreamConfig) -> Result<Linked> {
         .dynamic_cast::<Bin>()
         .map_err(|_| anyhow!("Media source's element should be a bin"))?;
     log::debug!("Building Aac pipeline");
-    let source = make_element("appsrc", "audsrc")?
-        .dynamic_cast::<AppSrc>()
-        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
-
-    source.set_is_live(false);
-    source.set_block(false);
-    source.set_min_latency(1000 / (stream_config.fps as i64));
-    source.set_property("emit-signals", false);
-    source.set_max_bytes(buffer_size as u64);
-    source.set_do_timestamp(false);
-    source.set_stream_type(AppStreamType::Stream);
+    let source = make_appsrc("audsrc", buffer_size, stream_config)?;
 
     let source = source
         .dynamic_cast::<Element>()
@@ -707,16 +815,7 @@ fn pipe_adpcm(bin: &Element, block_size: u32, stream_config: &StreamConfig) -> R
     // ! audioconvert
     // ! rtpL16pay name=pay1
 
-    let source = make_element("appsrc", "audsrc")?
-        .dynamic_cast::<AppSrc>()
-        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
-    source.set_is_live(false);
-    source.set_block(false);
-    source.set_min_latency(1000 / (stream_config.fps as i64));
-    source.set_property("emit-signals", false);
-    source.set_max_bytes(buffer_size as u64);
-    source.set_do_timestamp(false);
-    source.set_stream_type(AppStreamType::Stream);
+    let source = make_appsrc("audsrc", buffer_size, stream_config)?;
 
     source.set_caps(Some(
         &Caps::builder("audio/x-adpcm")
@@ -778,17 +877,7 @@ fn pipe_silence(bin: &Element, stream_config: &StreamConfig) -> Result<Linked> {
         .dynamic_cast::<Bin>()
         .map_err(|_| anyhow!("Media source's element should be a bin"))?;
     log::debug!("Building Silence pipeline");
-    let source = make_element("appsrc", "audsrc")?
-        .dynamic_cast::<AppSrc>()
-        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
-
-    source.set_is_live(false);
-    source.set_block(false);
-    source.set_min_latency(1000 / (stream_config.fps as i64));
-    source.set_property("emit-signals", false);
-    source.set_max_bytes(buffer_size as u64);
-    source.set_do_timestamp(false);
-    source.set_stream_type(AppStreamType::Stream);
+    let source = make_appsrc("audsrc", buffer_size, stream_config)?;
 
     let source = source
         .dynamic_cast::<Element>()
@@ -944,6 +1033,34 @@ fn make_dbl_queue(name: &str, buffer_size: u32) -> AnyResult<Element> {
     Ok(bin)
 }
 
+/// Creates the AppSrc that the pump thread feeds camera frames into.
+///
+/// The queue must be bounded by more than `max-bytes`: with `block=false`
+/// appsrc keeps queueing past `max-bytes` and only emits `enough-data`, which
+/// we do not listen to. Whenever the streaming thread stops draining the queue
+/// (pipeline not running, downstream blocked, sink waiting for timestamps that
+/// are ahead of the clock) every frame pushed into it is kept forever and the
+/// process grows at the stream bitrate until it is OOM-killed.
+///
+/// `leaky-type=downstream` makes `max-bytes` a real limit: when the queue is
+/// full the oldest queued buffer is discarded. `block` stays `false` so that a
+/// stalled pipeline never blocks the pump thread (and, through it, the camera
+/// connection).
+fn make_appsrc(name: &str, max_bytes: u32, stream_config: &StreamConfig) -> AnyResult<AppSrc> {
+    let source = make_element("appsrc", name)?
+        .dynamic_cast::<AppSrc>()
+        .map_err(|_| anyhow!("Cannot cast to appsrc."))?;
+    source.set_is_live(false);
+    source.set_block(false);
+    source.set_min_latency(1000 / (stream_config.fps as i64));
+    source.set_property("emit-signals", false);
+    source.set_max_bytes(max_bytes as u64);
+    source.set_leaky_type(AppLeakyType::Downstream);
+    source.set_do_timestamp(false);
+    source.set_stream_type(AppStreamType::Stream);
+    Ok(source)
+}
+
 fn make_queue(name: &str, buffer_size: u32) -> AnyResult<Element> {
     let queue = make_element("queue", &format!("queue1_{}", name))?;
     queue.set_property("max-size-bytes", buffer_size);
@@ -960,4 +1077,35 @@ fn make_queue(name: &str, buffer_size: u32) -> AnyResult<Element> {
 fn buffer_size(bitrate: u32) -> u32 {
     // 0.1 seconds (according to bitrate) or 4kb what ever is larger
     std::cmp::max(bitrate * 2 / 8u32, 4u32 * 1024u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_fps;
+
+    #[test]
+    fn fps_reported_as_value() {
+        let table = [25, 22, 20, 18, 16, 15, 12, 10, 8, 6, 4, 2];
+        // Values in the table are frame rates, even if they are also a
+        // valid index into it
+        assert_eq!(resolve_fps(25, &table), 25);
+        assert_eq!(resolve_fps(15, &table), 15);
+        assert_eq!(resolve_fps(10, &table), 10);
+        assert_eq!(resolve_fps(4, &table), 4);
+        assert_eq!(resolve_fps(7, &[15, 10, 7, 4]), 7);
+    }
+
+    #[test]
+    fn fps_reported_as_index() {
+        let table = [25, 22, 20, 18, 16, 15, 12, 10, 8, 6, 4, 2];
+        assert_eq!(resolve_fps(0, &table), 25);
+        assert_eq!(resolve_fps(1, &table), 22);
+        assert_eq!(resolve_fps(3, &table), 18);
+    }
+
+    #[test]
+    fn fps_unknown() {
+        assert_eq!(resolve_fps(30, &[25, 22, 20]), 30);
+        assert_eq!(resolve_fps(15, &[]), 15);
+    }
 }

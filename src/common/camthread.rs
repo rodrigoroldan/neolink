@@ -42,7 +42,7 @@ impl NeoCamThread {
         log::trace!("  - Connected");
 
         sleep(Duration::from_secs(2)).await; // Delay a little since some calls will error if camera is waking up
-        if let Err(e) = update_camera_time(&camera, &name, config.update_time).await {
+        if let Err(e) = update_camera_time(&camera, &name, config).await {
             log::warn!("Could not set camera time, (perhaps missing on this camera of your login in not an admin): {e:?}");
         }
         sleep(Duration::from_secs(2)).await; // Delay a little since some calls will error if camera is waking up
@@ -59,6 +59,22 @@ impl NeoCamThread {
                 v?;
                 Ok(())
             },
+            v = async {
+                // Keep the camera clock in sync while connected
+                if config.time_utc_offset_hours.is_none() || config.time_sync_interval == 0 {
+                    futures::future::pending::<()>().await;
+                }
+                let mut sync = interval(Duration::from_secs(config.time_sync_interval));
+                sync.tick().await; // first tick is immediate, we synced on connect
+                loop {
+                    sync.tick().await;
+                    if let Err(e) = update_camera_time(&camera, &name, config).await {
+                        log::warn!("{name}: Periodic camera time sync failed: {e:?}");
+                    }
+                }
+                #[allow(unreachable_code)]
+                AnyResult::<()>::Ok(())
+            } => v,
             v = async {
                 let mut interval = interval(Duration::from_secs(5));
                 let mut missed_pings = 0;
@@ -194,24 +210,57 @@ impl Drop for NeoCamThread {
     }
 }
 
-async fn update_camera_time(camera: &BcCamera, name: &str, update_time: bool) -> AnyResult<()> {
+async fn update_camera_time(camera: &BcCamera, name: &str, config: &CameraConfig) -> AnyResult<()> {
+    use time::{OffsetDateTime, UtcOffset};
+
     let cam_time = camera.get_time().await?;
+    // Wanted offset, if the user configured one
+    let wanted_offset = match config.time_utc_offset_hours {
+        Some(h) => Some(UtcOffset::from_hms(h as i8, 0, 0)?),
+        None => None,
+    };
+    let now = OffsetDateTime::now_utc();
+
     let mut update = false;
     if let Some(time) = cam_time {
         log::info!("{}: Camera time is already set: {}", name, time);
-        if update_time {
-            update = true;
+        match wanted_offset {
+            Some(offset) => {
+                let drift = (time - now).whole_seconds().unsigned_abs();
+                if time.offset() != offset {
+                    log::warn!(
+                        "{}: Camera time zone is {} but {} is wanted, Updating",
+                        name,
+                        time.offset(),
+                        offset
+                    );
+                    update = true;
+                } else if drift > config.time_max_drift {
+                    log::warn!(
+                        "{}: Camera clock drifted {}s (max {}s), Updating",
+                        name,
+                        drift,
+                        config.time_max_drift
+                    );
+                    update = true;
+                } else {
+                    log::info!("{}: Camera clock drift is {}s, OK", name, drift);
+                }
+            }
+            None => update = config.update_time,
         }
     } else {
         update = true;
         log::warn!("{}: Camera has no time set, Updating", name);
     }
     if update {
-        use std::time::SystemTime;
-        let new_time = SystemTime::now();
+        let new_time = match wanted_offset {
+            Some(offset) => now.to_offset(offset),
+            None => now,
+        };
 
-        log::info!("{}: Setting time to {:?}", name, new_time);
-        match camera.set_time(new_time.into()).await {
+        log::info!("{}: Setting time to {}", name, new_time);
+        match camera.set_time(new_time).await {
             Ok(_) => {
                 let cam_time = camera.get_time().await?;
                 if let Some(time) = cam_time {

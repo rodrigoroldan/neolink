@@ -178,7 +178,8 @@ fn try_build_timestamp(
             .with_second(second)
             .ok_or(Error::TimeParse)?,
     )?;
-    let offset = UtcOffset::from_whole_seconds(timezone)?;
+    // Reolink uses positive seconds to indicate a negative UTC offset (see `set_time`)
+    let offset = UtcOffset::from_whole_seconds(-timezone)?;
 
     Ok(PrimitiveDateTime::new(date, time).assume_offset(offset))
 }
