@@ -125,6 +125,7 @@ jobs:
         with:
           name: release-${{ matrix.os }}
           path: "target/release/neolink*"
+          retention-days: 3
   cross:
     needs: pre_job
     if: needs.pre_job.outputs.should_skip != 'true'
@@ -198,6 +199,7 @@ jobs:
         with:
           name: release-${{ matrix.arch }}-bookworm
           path: "target/${{ matrix.target }}/release/neolink*"
+          retention-days: 3
 
   push_to_registry:
     name: Build Docker image
